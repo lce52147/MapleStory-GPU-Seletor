@@ -105,8 +105,9 @@ function Get-RegistryMapleCandidates {
             } |
             ForEach-Object {
                 if ($_.InstallLocation) {
-                    # Join-Path throws when the drive letter no longer exists
-                    # (stale uninstall entry after re-partitioning).
+                    # Some installers store InstallLocation quoted ("D:\...").
+                    # Join-Path then treats '"D' as a drive name and throws
+                    # DriveNotFound, which used to abort the whole launcher.
                     try {
                         $out.Add([IO.Path]::Combine(([string]$_.InstallLocation).Trim().Trim('"'),'MapleStory.exe'))
                     }
