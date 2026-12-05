@@ -788,58 +788,16 @@ function Get-DxgiAdapterOrder {
 }
 
 function Get-AvailableGpuAdapters {
+    # DXGI alone is the source of truth: it lists every hardware adapter with
+    # its exact LUID, and EnumerateUnspecified already drops software adapters.
+    # No performance counters are read here.
     $dxgi = @(Get-DxgiAdapterOrder)
     if ($dxgi.Count -eq 0) {
         throw 'DXGI returned no physical GPU adapters.'
     }
 
-    # GPU performance counters are optional. On some systems the WMI class is
-    # missing (HRESULT 0x80041010, broken/disabled perf counters); DXGI alone
-    # still identifies every hardware adapter and its exact LUID.
-    $perf = @()
-    $script:GpuPerfCountersAvailable = $true
-    try {
-        $perf = @(
-            Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop
-        )
-    }
-    catch {
-        $script:GpuPerfCountersAvailable = $false
-        if ($Mode -notin @('Probe','DryRunPatch')) {
-            Write-Host ('GPU performance counters are unavailable ({0}); using DXGI adapter list only.' -f $_.Exception.Message.Trim()) -ForegroundColor Yellow
-        }
-    }
-
-    # With counters, keep only adapters that expose a physical GPU node.
-    # Without counters (or when none match), fall back to every non-software
-    # DXGI adapter; EnumerateUnspecified already drops software adapters.
-    $requirePhysicalCounter = $false
-    if ($perf.Count -gt 0) {
-        foreach ($adapter in $dxgi) {
-            if (@($perf | Where-Object { $_.Name -like "$($adapter.Luid)_phys_*" }).Count -gt 0) {
-                $requirePhysicalCounter = $true
-                break
-            }
-        }
-    }
-
     $result = [System.Collections.Generic.List[object]]::new()
     foreach ($adapter in $dxgi) {
-        $counter = $perf |
-            Where-Object { $_.Name -like "$($adapter.Luid)_phys_*" } |
-            Select-Object -First 1
-
-        if ($requirePhysicalCounter -and -not $counter) {
-            continue
-        }
-
-        $dedicatedUsageMiB = $null
-        $sharedUsageMiB = $null
-        if ($counter) {
-            $dedicatedUsageMiB = [math]::Round(([double]$counter.DedicatedUsage / 1MB),1)
-            $sharedUsageMiB = [math]::Round(([double]$counter.SharedUsage / 1MB),1)
-        }
-
         $result.Add([pscustomobject]@{
             Index = $result.Count + 1
             DxgiIndex = [int]$adapter.DxgiIndex
@@ -851,13 +809,7 @@ function Get-AvailableGpuAdapters {
             SubSysId = ('{0:X8}' -f [uint32]$adapter.SubSysId)
             DedicatedMemoryMiB = [math]::Round(([double]$adapter.DedicatedVideoMemory / 1MB),1)
             SharedMemoryMiB = [math]::Round(([double]$adapter.SharedSystemMemory / 1MB),1)
-            DedicatedUsageMiB = $dedicatedUsageMiB
-            SharedUsageMiB = $sharedUsageMiB
         })
-    }
-
-    if ($result.Count -eq 0) {
-        throw 'DXGI returned no usable GPU adapters.'
     }
 
     @($result)
@@ -1600,7 +1552,7 @@ if ($Mode -eq 'Probe') {
         AdapterCount = $adapters.Count
         Adapters = @(
             $adapters |
-                Select-Object Index,DxgiIndex,Name,Luid,AdapterLuid,VendorId,DeviceId,SubSysId,DedicatedMemoryMiB,SharedMemoryMiB,DedicatedUsageMiB,SharedUsageMiB
+                Select-Object Index,DxgiIndex,Name,Luid,AdapterLuid,VendorId,DeviceId,SubSysId,DedicatedMemoryMiB,SharedMemoryMiB
         )
     } | ConvertTo-Json -Depth 7
     exit 0
