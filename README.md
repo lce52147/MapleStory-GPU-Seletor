@@ -46,14 +46,20 @@ The scanner fails closed when it cannot uniquely identify the expected control-f
 
 The launcher does not assume MapleStory is installed on C:, D:, or E:. It searches in this order:
 
-1. cached path from the previous successful discovery
-2. the folder containing the launcher
-3. Desktop, Public Desktop, Documents, and Downloads
-4. Desktop / Start Menu shortcuts
-5. Windows uninstall registry entries
-6. Steam libraries from `steamapps\libraryfolders.vdf`
-7. common regional install layouts across every local fixed drive
-8. full fixed-drive search only as a final fallback
+1. `-GameLocation "<MapleStory folder or MapleStory.exe>"`, when passed
+2. the folder containing the launcher (put the CMD + PS1 next to `MapleStory.exe` to skip all searching; this also overrides a stale cache)
+3. cached path from the previous successful discovery
+4. Desktop, Public Desktop, Documents, and Downloads
+5. Desktop / Start Menu shortcuts
+6. Windows uninstall registry entries
+7. Steam libraries from `steamapps\libraryfolders.vdf`
+8. common regional install layouts across every local partition
+9. full search of every local partition
+10. manual folder picker when nothing was found, or option `[0]` in the installation list
+
+Local partitions are enumerated from `System.IO.DriveInfo`, `Win32_LogicalDisk`, and `Win32_Volume` together: fixed and removable volumes with a drive letter, plus partitions mounted into an NTFS folder. A failing WMI query no longer leaves the drive list empty.
+
+The manual picker accepts the MapleStory folder itself or any parent folder; a parent folder is searched recursively.
 
 Known layouts currently include:
 

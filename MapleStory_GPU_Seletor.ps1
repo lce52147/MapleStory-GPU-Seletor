@@ -4,6 +4,9 @@ param(
 
     [int]$GpuIndex = 0,
 
+    # MapleStory folder or MapleStory.exe path. Overrides cached/automatic discovery.
+    [string]$GameLocation,
+
     [int]$TargetPid,
     [long]$StartTicks,
     [string]$Backup,
@@ -231,6 +234,64 @@ function Get-MapleInstallLabel([string]$Path) {
     return 'MapleStory'
 }
 
+function Get-LocalDriveRoots {
+    # Every local partition that can hold a game: fixed and removable volumes
+    # with a drive letter, plus partitions mounted into an NTFS folder.
+    # WMI alone is not trusted: when the CIM query fails it returned nothing,
+    # which silently skipped every partition.
+    $roots = [System.Collections.Generic.List[string]]::new()
+
+    try {
+        foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+            try {
+                if (
+                    $drive.IsReady -and
+                    ($drive.DriveType -eq [IO.DriveType]::Fixed -or $drive.DriveType -eq [IO.DriveType]::Removable)
+                ) {
+                    $roots.Add($drive.RootDirectory.FullName)
+                }
+            }
+            catch {}
+        }
+    }
+    catch {}
+
+    try {
+        Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2 OR DriveType=3' -ErrorAction Stop |
+            ForEach-Object {
+                if ($_.DeviceID) {
+                    $roots.Add([string]$_.DeviceID + '\')
+                }
+            }
+    }
+    catch {}
+
+    try {
+        Get-CimInstance Win32_Volume -Filter 'DriveType=2 OR DriveType=3' -ErrorAction Stop |
+            ForEach-Object {
+                $name = [string]$_.Name
+                if ($name -and -not $name.StartsWith('\\') -and (Test-Path -LiteralPath $name -PathType Container)) {
+                    $roots.Add($name)
+                }
+            }
+    }
+    catch {}
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($root in $roots) {
+        $normalized = $root.TrimEnd('\') + '\'
+        # Card readers without media and similar not-ready volumes are skipped.
+        if (-not (Test-Path -LiteralPath $normalized -PathType Container)) {
+            continue
+        }
+        if ($seen.Add($normalized)) {
+            $out.Add($normalized)
+        }
+    }
+    @($out)
+}
+
 function Get-FastMapleCandidates {
     $out = [System.Collections.Generic.List[string]]::new()
 
@@ -254,8 +315,7 @@ function Get-FastMapleCandidates {
         $out.Add($p)
     }
 
-    $drives = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty DeviceID
+    $drives = @(Get-LocalDriveRoots)
 
     $knownRelativePaths = @(
         # Taiwan MapleStory (TMS)
@@ -287,7 +347,7 @@ function Get-FastMapleCandidates {
 
     foreach ($drive in $drives) {
         foreach ($relative in $knownRelativePaths) {
-            $out.Add((Join-Path ($drive + '\') $relative))
+            $out.Add([IO.Path]::Combine($drive,$relative))
         }
     }
 
@@ -301,12 +361,14 @@ function Get-FastMapleCandidates {
 
 function Find-MapleStoryOnLocalDrives {
     $found = [System.Collections.Generic.List[string]]::new()
-    $drives = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue |
-        Select-Object -ExpandProperty DeviceID
+    $drives = @(Get-LocalDriveRoots)
 
     foreach ($drive in $drives) {
+        if ($Mode -notin @('Probe','DryRunPatch')) {
+            Write-Host ("Searching {0} for MapleStory.exe..." -f $drive) -ForegroundColor DarkGray
+        }
         try {
-            Get-ChildItem -LiteralPath ($drive + '\') -Filter 'MapleStory.exe' -File -Recurse -Force -ErrorAction SilentlyContinue |
+            Get-ChildItem -LiteralPath $drive -Filter 'MapleStory.exe' -File -Recurse -Force -ErrorAction SilentlyContinue |
                 ForEach-Object { $found.Add($_.FullName) }
         }
         catch {}
@@ -315,19 +377,181 @@ function Find-MapleStoryOnLocalDrives {
     @($found | Select-Object -Unique)
 }
 
+function Get-MapleExeFromUserPath([string]$InputPath) {
+    # Accepts MapleStory.exe, its folder, or a parent folder of the install.
+    if (-not $InputPath) {
+        return @()
+    }
+
+    $path = [Environment]::ExpandEnvironmentVariables($InputPath.Trim().Trim('"').Trim())
+    if (-not $path) {
+        return @()
+    }
+
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        if ([IO.Path]::GetFileName($path) -ieq 'MapleStory.exe') {
+            return @((Resolve-Path -LiteralPath $path).Path)
+        }
+        $path = Split-Path -Parent $path
+    }
+
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+        return @()
+    }
+
+    $direct = Join-Path $path 'MapleStory.exe'
+    if (Test-Path -LiteralPath $direct -PathType Leaf) {
+        return @((Resolve-Path -LiteralPath $direct).Path)
+    }
+
+    if ($Mode -notin @('Probe','DryRunPatch')) {
+        Write-Host ("Searching {0} for MapleStory.exe..." -f $path) -ForegroundColor DarkGray
+    }
+    @(
+        Get-ChildItem -LiteralPath $path -Filter 'MapleStory.exe' -File -Recurse -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName } |
+            Select-Object -Unique
+    )
+}
+
+function Show-MapleFolderDialog {
+    # Returns @{ Available = bool; Path = string or $null }.
+    $result = @{ Available = $false; Path = $null }
+
+    try {
+        if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
+            return $result
+        }
+
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.TopMost = $true
+        $owner.ShowInTaskbar = $false
+
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = 'Select the MapleStory folder (the folder that contains MapleStory.exe).'
+        $dialog.ShowNewFolderButton = $false
+
+        $result.Available = $true
+        try {
+            if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $result.Path = $dialog.SelectedPath
+            }
+        }
+        finally {
+            $dialog.Dispose()
+            $owner.Dispose()
+        }
+    }
+    catch {}
+
+    $result
+}
+
+function Request-MapleStoryPathManually {
+    Write-Host ''
+    Write-Host 'Select the MapleStory folder manually.' -ForegroundColor Yellow
+
+    while ($true) {
+        $dialog = Show-MapleFolderDialog
+        if ($dialog.Available) {
+            if (-not $dialog.Path) {
+                throw 'MapleStory folder selection was cancelled.'
+            }
+            $picked = $dialog.Path
+        }
+        else {
+            $picked = Read-Host 'Paste the MapleStory folder path (empty to cancel)'
+            if (-not $picked) {
+                throw 'MapleStory folder selection was cancelled.'
+            }
+        }
+
+        $found = @(Get-MapleExeFromUserPath -InputPath $picked)
+        if ($found.Count -eq 1) {
+            return $found[0]
+        }
+        if ($found.Count -gt 1) {
+            return (Select-MapleCandidate -Candidates $found -AllowBrowse:$false)
+        }
+
+        Write-Host ("MapleStory.exe was not found under: {0}" -f $picked) -ForegroundColor Red
+    }
+}
+
+function Select-MapleCandidate([string[]]$Candidates,[bool]$AllowBrowse = $true) {
+    Write-Host ''
+    Write-Host 'MapleStory installations found:' -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Candidates.Count; $i++) {
+        $label = Get-MapleInstallLabel -Path $Candidates[$i]
+        Write-Host ('[{0}] [{1}] {2}' -f ($i + 1),$label,$Candidates[$i])
+    }
+    if ($AllowBrowse) {
+        Write-Host '[0] None of these - choose the folder manually'
+    }
+
+    $low = if ($AllowBrowse) { 0 } else { 1 }
+    while ($true) {
+        $raw = Read-Host ('Select MapleStory installation [{0}-{1}]' -f $low,$Candidates.Count)
+        $index = -1
+        if ([int]::TryParse($raw,[ref]$index)) {
+            if ($AllowBrowse -and $index -eq 0) {
+                return (Request-MapleStoryPathManually)
+            }
+            if ($index -ge 1 -and $index -le $Candidates.Count) {
+                return $Candidates[$index - 1]
+            }
+        }
+    }
+}
+
 function Resolve-MapleStoryPath {
+    $interactive = $Mode -notin @('Probe','DryRunPatch')
+
+    # 1. Explicit -GameLocation always wins.
+    if ($GameLocation) {
+        $explicit = @(Get-MapleExeFromUserPath -InputPath $GameLocation)
+        if ($explicit.Count -eq 0) {
+            throw "MapleStory.exe was not found under -GameLocation: $GameLocation"
+        }
+        $selected = $explicit[0]
+        if ($explicit.Count -gt 1 -and $interactive) {
+            $selected = Select-MapleCandidate -Candidates $explicit -AllowBrowse:$false
+        }
+        Save-Config -MapleStoryPath $selected
+        return $selected
+    }
+
+    # 2. Launcher placed inside the game folder: beats a stale cached path.
+    if ($PSScriptRoot) {
+        $local = Join-Path $PSScriptRoot 'MapleStory.exe'
+        if (Test-Path -LiteralPath $local -PathType Leaf) {
+            $local = (Resolve-Path -LiteralPath $local).Path
+            Save-Config -MapleStoryPath $local
+            return $local
+        }
+    }
+
+    # 3. Cached path from a previous run.
     $config = Read-Config
     if ($config -and $config.MapleStoryPath -and (Test-Path -LiteralPath $config.MapleStoryPath -PathType Leaf)) {
         return (Resolve-Path -LiteralPath $config.MapleStoryPath).Path
     }
 
+    # 4. Automatic discovery.
     $candidates = @(Get-FastMapleCandidates)
     if ($candidates.Count -eq 0) {
         $candidates = @(Find-MapleStoryOnLocalDrives)
     }
 
     if ($candidates.Count -eq 0) {
-        throw 'MapleStory.exe was not found on local fixed drives.'
+        if (-not $interactive) {
+            throw 'MapleStory.exe was not found on local drives. Pass -GameLocation "<MapleStory folder>".'
+        }
+        Write-Host 'MapleStory.exe was not found automatically on local drives.' -ForegroundColor Yellow
+        $selected = Request-MapleStoryPathManually
+        Save-Config -MapleStoryPath $selected
+        return $selected
     }
 
     if ($candidates.Count -eq 1) {
@@ -335,26 +559,13 @@ function Resolve-MapleStoryPath {
         return $candidates[0]
     }
 
-    if ($Mode -in @('Probe','DryRunPatch')) {
+    if (-not $interactive) {
         return $candidates[0]
     }
 
-    Write-Host ''
-    Write-Host 'Multiple MapleStory installations found:' -ForegroundColor Cyan
-    for ($i = 0; $i -lt $candidates.Count; $i++) {
-        $label = Get-MapleInstallLabel -Path $candidates[$i]
-        Write-Host ('[{0}] [{1}] {2}' -f ($i + 1),$label,$candidates[$i])
-    }
-
-    while ($true) {
-        $raw = Read-Host ('Select MapleStory installation [1-{0}]' -f $candidates.Count)
-        $index = 0
-        if ([int]::TryParse($raw,[ref]$index) -and $index -ge 1 -and $index -le $candidates.Count) {
-            $selected = $candidates[$index - 1]
-            Save-Config -MapleStoryPath $selected
-            return $selected
-        }
-    }
+    $selected = Select-MapleCandidate -Candidates $candidates
+    Save-Config -MapleStoryPath $selected
+    return $selected
 }
 
 function Initialize-DxgiProbe {
