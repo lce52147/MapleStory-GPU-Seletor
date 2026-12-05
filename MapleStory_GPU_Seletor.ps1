@@ -105,7 +105,12 @@ function Get-RegistryMapleCandidates {
             } |
             ForEach-Object {
                 if ($_.InstallLocation) {
-                    $out.Add((Join-Path ([string]$_.InstallLocation) 'MapleStory.exe'))
+                    # Join-Path throws when the drive letter no longer exists
+                    # (stale uninstall entry after re-partitioning).
+                    try {
+                        $out.Add([IO.Path]::Combine(([string]$_.InstallLocation).Trim().Trim('"'),'MapleStory.exe'))
+                    }
+                    catch {}
                 }
                 if ($_.DisplayIcon) {
                     $icon = ([string]$_.DisplayIcon).Split(',')[0].Trim('"')
@@ -299,20 +304,22 @@ function Get-FastMapleCandidates {
         $out.Add((Join-Path $PSScriptRoot 'MapleStory.exe'))
     }
 
-    foreach ($p in @(Get-UserFolderMapleCandidates)) {
-        $out.Add($p)
-    }
-
-    foreach ($p in @(Get-ShortcutTargets)) {
-        $out.Add($p)
-    }
-
-    foreach ($p in @(Get-RegistryMapleCandidates)) {
-        $out.Add($p)
-    }
-
-    foreach ($p in @(Get-SteamMapleCandidates)) {
-        $out.Add($p)
+    # One broken source (stale registry entry, missing drive letter, ...) must
+    # not abort discovery from the remaining sources.
+    foreach ($source in @(
+        'Get-UserFolderMapleCandidates',
+        'Get-ShortcutTargets',
+        'Get-RegistryMapleCandidates',
+        'Get-SteamMapleCandidates'
+    )) {
+        try {
+            foreach ($p in @(& $source)) {
+                if ($p) {
+                    $out.Add([string]$p)
+                }
+            }
+        }
+        catch {}
     }
 
     $drives = @(Get-LocalDriveRoots)
@@ -353,8 +360,12 @@ function Get-FastMapleCandidates {
 
     @(
         $out |
-            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
-            ForEach-Object { (Resolve-Path -LiteralPath $_).Path } |
+            Where-Object {
+                $ok = $false
+                try { $ok = $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } catch {}
+                $ok
+            } |
+            ForEach-Object { [IO.Path]::GetFullPath($_) } |
             Select-Object -Unique
     )
 }
