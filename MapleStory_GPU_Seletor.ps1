@@ -793,9 +793,35 @@ function Get-AvailableGpuAdapters {
         throw 'DXGI returned no physical GPU adapters.'
     }
 
-    $perf = @(
-        Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop
-    )
+    # GPU performance counters are optional. On some systems the WMI class is
+    # missing (HRESULT 0x80041010, broken/disabled perf counters); DXGI alone
+    # still identifies every hardware adapter and its exact LUID.
+    $perf = @()
+    $script:GpuPerfCountersAvailable = $true
+    try {
+        $perf = @(
+            Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop
+        )
+    }
+    catch {
+        $script:GpuPerfCountersAvailable = $false
+        if ($Mode -notin @('Probe','DryRunPatch')) {
+            Write-Host ('GPU performance counters are unavailable ({0}); using DXGI adapter list only.' -f $_.Exception.Message.Trim()) -ForegroundColor Yellow
+        }
+    }
+
+    # With counters, keep only adapters that expose a physical GPU node.
+    # Without counters (or when none match), fall back to every non-software
+    # DXGI adapter; EnumerateUnspecified already drops software adapters.
+    $requirePhysicalCounter = $false
+    if ($perf.Count -gt 0) {
+        foreach ($adapter in $dxgi) {
+            if (@($perf | Where-Object { $_.Name -like "$($adapter.Luid)_phys_*" }).Count -gt 0) {
+                $requirePhysicalCounter = $true
+                break
+            }
+        }
+    }
 
     $result = [System.Collections.Generic.List[object]]::new()
     foreach ($adapter in $dxgi) {
@@ -803,8 +829,15 @@ function Get-AvailableGpuAdapters {
             Where-Object { $_.Name -like "$($adapter.Luid)_phys_*" } |
             Select-Object -First 1
 
-        if (-not $counter) {
+        if ($requirePhysicalCounter -and -not $counter) {
             continue
+        }
+
+        $dedicatedUsageMiB = $null
+        $sharedUsageMiB = $null
+        if ($counter) {
+            $dedicatedUsageMiB = [math]::Round(([double]$counter.DedicatedUsage / 1MB),1)
+            $sharedUsageMiB = [math]::Round(([double]$counter.SharedUsage / 1MB),1)
         }
 
         $result.Add([pscustomobject]@{
@@ -818,13 +851,13 @@ function Get-AvailableGpuAdapters {
             SubSysId = ('{0:X8}' -f [uint32]$adapter.SubSysId)
             DedicatedMemoryMiB = [math]::Round(([double]$adapter.DedicatedVideoMemory / 1MB),1)
             SharedMemoryMiB = [math]::Round(([double]$adapter.SharedSystemMemory / 1MB),1)
-            DedicatedUsageMiB = [math]::Round(([double]$counter.DedicatedUsage / 1MB),1)
-            SharedUsageMiB = [math]::Round(([double]$counter.SharedUsage / 1MB),1)
+            DedicatedUsageMiB = $dedicatedUsageMiB
+            SharedUsageMiB = $sharedUsageMiB
         })
     }
 
     if ($result.Count -eq 0) {
-        throw 'No DXGI adapter could be matched to GPU performance counters.'
+        throw 'DXGI returned no usable GPU adapters.'
     }
 
     @($result)
@@ -1182,6 +1215,23 @@ function Apply-DllPatchPlan([object]$Plan) {
 }
 
 function Verify-ProcessGpu([System.Diagnostics.Process]$Process,[object]$Adapter) {
+    # Without the GPU process-memory counter class there is nothing to measure.
+    # Report the check as skipped instead of failing a launch that may be fine.
+    try {
+        Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction Stop |
+            Select-Object -First 1 |
+            Out-Null
+    }
+    catch {
+        return [pscustomobject]@{
+            Skipped = $true
+            Reason = $_.Exception.Message.Trim()
+            DedicatedUsage = 0L
+            SharedUsage = 0L
+            TotalUsage = 0L
+        }
+    }
+
     $deadline = (Get-Date).AddSeconds(30)
     $selectedUsage = 0L
     $selectedDedicated = 0L
@@ -1212,6 +1262,8 @@ function Verify-ProcessGpu([System.Diagnostics.Process]$Process,[object]$Adapter
     }
 
     [pscustomobject]@{
+        Skipped = $false
+        Reason = $null
         DedicatedUsage = $selectedDedicated
         SharedUsage = $selectedShared
         TotalUsage = $selectedUsage
@@ -1481,13 +1533,23 @@ function Invoke-DllAdapterSelectionBackend([string]$MapleStoryPath,[object]$Adap
 
         $gpu = Verify-ProcessGpu -Process $proc -Adapter $Adapter
 
-        Write-Host (
-            "PASS: MapleStory is using '{0}'. DXGI index={1}; dedicated={2:N1} MiB; shared={3:N1} MiB." -f
-            $Adapter.Name,
-            $Adapter.DxgiIndex,
-            ($gpu.DedicatedUsage / 1MB),
-            ($gpu.SharedUsage / 1MB)
-        ) -ForegroundColor Green
+        if ($gpu.Skipped) {
+            Write-Host (
+                "MapleStory was launched on '{0}' (LUID={1}), but GPU usage could not be verified: GPU performance counters are unavailable ({2}). Check Task Manager > Performance to confirm." -f
+                $Adapter.Name,
+                $Adapter.Luid,
+                $gpu.Reason
+            ) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host (
+                "PASS: MapleStory is using '{0}'. DXGI index={1}; dedicated={2:N1} MiB; shared={3:N1} MiB." -f
+                $Adapter.Name,
+                $Adapter.DxgiIndex,
+                ($gpu.DedicatedUsage / 1MB),
+                ($gpu.SharedUsage / 1MB)
+            ) -ForegroundColor Green
+        }
 
         Write-Host "Canonical Gr2D: SHA256=$(Hash $dll); Signature=$((Get-AuthenticodeSignature $dll).Status)" -ForegroundColor Green
 
